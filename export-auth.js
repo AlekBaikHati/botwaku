@@ -1,131 +1,120 @@
+'use strict'
+
 /**
  * export-auth.js
- *
- * Jalankan setelah bot login dan terhubung di lokal.
- * Script ini akan:
- *   1. Membaca folder ./auth
- *   2. Encode ke base64 (WA_AUTH_DATA)
- *   3. Membuat/update file .env dengan semua variabel yang dibutuhkan
- *   4. Mencetak instruksi untuk Koyeb
- *
- * Usage:
- *   npm run export-auth
+ * Jalankan setelah bot login lokal: npm run export-auth
+ * Akan membuat .env lengkap dan print nilai untuk Koyeb.
  */
-
-'use strict'
 
 const fs   = require('fs')
 const path = require('path')
+const zlib = require('zlib')
 const rl   = require('readline')
 
 const AUTH_DIR = './auth'
 const ENV_FILE = '.env'
 
-// ── Baca auth ─────────────────────────────────────────────────────────────────
+// ── Validasi folder auth ──────────────────────────────────────────────────────
 if (!fs.existsSync(AUTH_DIR)) {
-  console.error('❌ Folder ./auth tidak ditemukan.')
-  console.error('   Jalankan bot dulu (npm start) dan scan QR sampai Connected.')
+  console.error('❌ Folder ./auth tidak ditemukan. Jalankan bot dulu (npm start) dan scan QR.')
+  process.exit(1)
+}
+const allFiles = fs.readdirSync(AUTH_DIR)
+if (!allFiles.includes('creds.json')) {
+  console.error('❌ creds.json tidak ada. Pastikan bot sudah login dan terhubung.')
   process.exit(1)
 }
 
-const files = fs.readdirSync(AUTH_DIR)
-if (files.length === 0) {
-  console.error('❌ Folder ./auth kosong.')
-  console.error('   Jalankan bot dulu (npm start) dan scan QR sampai Connected.')
-  process.exit(1)
-}
+// ── Filter file yang dibutuhkan ───────────────────────────────────────────────
+const NEEDED = (name) =>
+  name === 'creds.json' ||
+  name.startsWith('app-state-sync-key-')
 
+const selectedFiles = allFiles.filter(NEEDED)
+console.log(`\n📂 Export ${selectedFiles.length} dari ${allFiles.length} file:`)
+selectedFiles.forEach(f => {
+  const size = fs.statSync(path.join(AUTH_DIR, f)).size
+  console.log(`   ✓ ${f} (${(size/1024).toFixed(1)}KB)`)
+})
+
+// ── Baca dan encode ───────────────────────────────────────────────────────────
 const data = {}
-for (const file of files) {
-  try {
-    data[file] = JSON.parse(fs.readFileSync(path.join(AUTH_DIR, file), 'utf8'))
-  } catch {
-    data[file] = fs.readFileSync(path.join(AUTH_DIR, file), 'utf8')
-  }
+for (const file of selectedFiles) {
+  try { data[file] = JSON.parse(fs.readFileSync(path.join(AUTH_DIR, file), 'utf8')) }
+  catch { data[file] = fs.readFileSync(path.join(AUTH_DIR, file), 'utf8') }
 }
 
-const WA_AUTH_DATA = Buffer.from(JSON.stringify(data)).toString('base64')
+const json       = JSON.stringify(data)
+const WA_AUTH_DATA = Buffer.from(json, 'utf8').toString('base64')
 
-// ── Baca .env yang sudah ada (kalau ada) ─────────────────────────────────────
+console.log(`\n📦 Ukuran: ${(WA_AUTH_DATA.length/1024).toFixed(1)}KB`)
+if (WA_AUTH_DATA.length > 65536) {
+  console.warn(`⚠️  Melebihi limit Koyeb 64KB (${(WA_AUTH_DATA.length/1024).toFixed(1)}KB)`)
+}
+
+// ── Baca .env lama ────────────────────────────────────────────────────────────
 let existingEnv = {}
 if (fs.existsSync(ENV_FILE)) {
-  const lines = fs.readFileSync(ENV_FILE, 'utf8').split('\n')
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const idx = trimmed.indexOf('=')
+  for (const line of fs.readFileSync(ENV_FILE, 'utf8').split('\n')) {
+    const t = line.trim()
+    if (!t || t.startsWith('#')) continue
+    const idx = t.indexOf('=')
     if (idx === -1) continue
-    existingEnv[trimmed.substring(0, idx)] = trimmed.substring(idx + 1)
+    existingEnv[t.substring(0, idx)] = t.substring(idx + 1)
   }
 }
 
-// ── Minta MY_JID kalau belum ada ─────────────────────────────────────────────
+// ── Tanya MY_JID ─────────────────────────────────────────────────────────────
 function askMyJid() {
   return new Promise(resolve => {
     if (existingEnv.MY_JID) {
-      console.log(`ℹ️  MY_JID sudah ada di .env: ${existingEnv.MY_JID}`)
+      console.log(`\nℹ️  MY_JID sudah ada: ${existingEnv.MY_JID}`)
       return resolve(existingEnv.MY_JID)
     }
-
     const r = rl.createInterface({ input: process.stdin, output: process.stdout })
-    r.question('📱 Masukkan nomermu (contoh: 628XXXXXXXXXX): ', answer => {
+    r.question('\n📱 Masukkan nomermu (contoh: 628XXXXXXXXXX): ', answer => {
       r.close()
-      let jid = answer.trim()
-      // Hapus + di depan kalau ada
-      jid = jid.replace(/^\+/, '')
-      // Hapus 0 di depan dan ganti dengan 62 kalau masih lokal
+      let jid = answer.trim().replace(/^\+/, '')
       if (jid.startsWith('0')) jid = '62' + jid.substring(1)
-      // Tambah @s.whatsapp.net kalau belum ada
-      if (!jid.includes('@')) jid = jid + '@s.whatsapp.net'
+      if (!jid.includes('@')) jid += '@s.whatsapp.net'
       resolve(jid)
     })
   })
 }
 
 async function main() {
-  const myJid   = await askMyJid()
-  const prefix  = existingEnv.PREFIX  || '!'
-  const port    = existingEnv.PORT    || '3000'
+  const myJid     = await askMyJid()
+  const prefix    = existingEnv.PREFIX    || '!'
+  const port      = existingEnv.PORT      || '3000'
   const adminJids = existingEnv.ADMIN_JIDS || myJid
 
-  // ── Tulis .env ───────────────────────────────────────────────────────────
+  // ── Tulis .env ──────────────────────────────────────────────────────────────
   const envContent = [
     `# WA Bot — Environment Variables`,
-    `# File ini TIDAK boleh di-commit ke GitHub (sudah ada di .gitignore)`,
+    `# JANGAN commit file ini ke GitHub`,
     ``,
-    `# Nomermu dalam format internasional + @s.whatsapp.net`,
     `MY_JID=${myJid}`,
-    ``,
-    `# Admin yang boleh pakai perintah bot (pisah koma kalau lebih dari satu)`,
     `ADMIN_JIDS=${adminJids}`,
-    ``,
-    `# Prefix perintah bot (default: !)`,
     `PREFIX=${prefix}`,
-    ``,
-    `# Port health server (default: 3000)`,
     `PORT=${port}`,
-    ``,
-    `# Session WhatsApp (di-generate otomatis, jangan edit manual)`,
     `WA_AUTH_DATA=${WA_AUTH_DATA}`,
   ].join('\n')
 
   fs.writeFileSync(ENV_FILE, envContent)
-  console.log(`\n✅ File .env berhasil dibuat/diperbarui!\n`)
+  console.log(`\n✅ .env berhasil diperbarui!\n`)
 
-  // ── Instruksi Koyeb ──────────────────────────────────────────────────────
+  // ── Print untuk Koyeb ───────────────────────────────────────────────────────
   console.log('═'.repeat(60))
-  console.log('📋 SALIN INI KE ENVIRONMENT VARIABLES KOYEB:')
+  console.log('📋 PASTE KE KOYEB → Service → Environment Variables:')
   console.log('═'.repeat(60))
   console.log(`MY_JID=${myJid}`)
   console.log(`ADMIN_JIDS=${adminJids}`)
   console.log(`PREFIX=${prefix}`)
-  console.log(`PORT=${port}`)
+  console.log(`PORT=8080`)
   console.log(`WA_AUTH_DATA=${WA_AUTH_DATA}`)
   console.log('═'.repeat(60))
-  console.log('\n✅ Selesai! Paste nilai-nilai di atas ke Koyeb dashboard → Service → Environment Variables')
+  console.log('\n⚠️  PORT di Koyeb harus 8080 (bukan 3000)!')
+  console.log('✅ Selesai!')
 }
 
-main().catch(err => {
-  console.error('❌ Error:', err.message)
-  process.exit(1)
-})
+main().catch(err => { console.error('❌', err.message); process.exit(1) })

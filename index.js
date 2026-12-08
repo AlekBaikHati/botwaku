@@ -29,7 +29,7 @@ const {
 
 // ── Konfigurasi ──────────────────────────────────────────────────────────────
 const MY_JID   = process.env.MY_JID   || ''
-const PORT     = process.env.PORT     || 3000
+const PORT     = parseInt(process.env.PORT) || 8080   // Koyeb default: 8080
 const PREFIX   = process.env.PREFIX   || '!'
 const AUTH_DIR = './auth'
 const LOG_FILE = 'bot.log'
@@ -54,19 +54,33 @@ if (fs.existsSync(LOG_FILE)) fs.writeFileSync(LOG_FILE, '')
 // ── Restore session (Koyeb) ───────────────────────────────────────────────────
 if (process.env.WA_AUTH_DATA) {
   if (!fs.existsSync(AUTH_DIR)) fs.mkdirSync(AUTH_DIR, { recursive: true })
-  const files = JSON.parse(Buffer.from(process.env.WA_AUTH_DATA, 'base64').toString('utf8'))
-  for (const [name, content] of Object.entries(files)) {
-    fs.writeFileSync(path.join(AUTH_DIR, name), JSON.stringify(content))
+  try {
+    const files = JSON.parse(Buffer.from(process.env.WA_AUTH_DATA, 'base64').toString('utf8'))
+    for (const [name, content] of Object.entries(files)) {
+      fs.writeFileSync(path.join(AUTH_DIR, name), JSON.stringify(content))
+    }
+    console.log('[AUTH] ✅ Session dipulihkan')
+  } catch (e) {
+    console.error('[AUTH] ❌ Gagal decode WA_AUTH_DATA:', e.message)
   }
-  console.log('[AUTH] ✅ Session dipulihkan')
 }
 
-// ── Health server ─────────────────────────────────────────────────────────────
+// ── Health server + Auto self-ping ────────────────────────────────────────────
 let waConnected = false
-http.createServer((_req, res) => {
+const server = http.createServer((_req, res) => {
   res.writeHead(200, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify({ ok: waConnected, ts: new Date().toISOString() }))
 }).listen(PORT, () => console.log(`[HTTP] ✅ Port ${PORT}`))
+
+// Self-ping setiap 4 menit biar Koyeb tidak sleep
+// Juga bisa tambah PING_URL di env untuk ping URL publik Koyeb-mu
+const PING_URL = process.env.PING_URL || null
+setInterval(() => {
+  const url = PING_URL || `http://localhost:${PORT}/`
+  http.get(url, (res) => {
+    res.resume() // buang response body
+  }).on('error', () => {}) // silent error
+}, 4 * 60 * 1000)
 
 // ── Logger ───────────────────────────────────────────────────────────────────
 function log(text) {
@@ -239,6 +253,43 @@ async function startBot() {
 
   sock.ev.on('creds.update', saveCreds)
 
+  // ── Handler update pesan (viewonce media URL tersedia setelah delay) ───────
+  sock.ev.on('messages.update', async (updates) => {
+    for (const update of updates) {
+      try {
+        if (!update.update?.message) continue
+        const norm = normalizeMessageContent(update.update.message)
+        if (!norm) continue
+        // Cek apakah update ini berisi viewonce dengan media lengkap
+        const type = getContentType(norm)
+        if (!type) continue
+        const node = norm[type]
+        if (!node?.viewOnce) continue
+        if (!node.url && !node.directPath) continue // masih kosong
+
+        const name  = 'Unknown'
+        const waktu = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })
+        log(`📸 VIEW ONCE UPDATE (${type}) url=ADA ✅`)
+
+        const mediaInfo = { key: type, media: node, mimetype: node.mimetype || '' }
+        const buffer    = await downloadMedia(mediaInfo)
+        log(`✅ Downloaded via update (${buffer.length} bytes)`)
+
+        const cap = [`👤 Dari: (update)`, `📅 ${waktu}`].join('\n')
+        if (type === 'imageMessage') {
+          await sock.sendMessage(MY_JID, { image: buffer, caption: cap })
+        } else if (type === 'videoMessage') {
+          await sock.sendMessage(MY_JID, { video: buffer, caption: cap })
+        } else {
+          await sock.sendMessage(MY_JID, { document: buffer, fileName: 'recovered.bin', caption: cap })
+        }
+        log('📤 View once (update) → MY_JID ✅')
+      } catch (err) {
+        log('❌ Update handler error: ' + err.message)
+      }
+    }
+  })
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return
 
@@ -284,6 +335,10 @@ async function startBot() {
         if (quoted && isViewOnce(quoted)) {
           log(`📸 VIEW ONCE dari ${name} (${rawSender}) ✅`)
           const unwrapped = unwrapViewOnce(quoted)
+          // Debug: lihat struktur lengkap untuk diagnosis
+          const type = getContentType(unwrapped)
+          const node = unwrapped?.[type] || {}
+          log(`🔍 type=${type} url=${node.url ? 'ADA' : 'KOSONG'} directPath=${node.directPath ? 'ADA' : 'KOSONG'} mediaKey=${node.mediaKey ? 'ADA' : 'KOSONG'} keys=${Object.keys(node).join(',')}`)
           const mediaInfo = extractMediaInfo(unwrapped)
 
           if (!mediaInfo) {
@@ -326,7 +381,8 @@ async function startBot() {
         // Harus dicek SEBELUM `if (!cmd) continue` karena voice note tidak
         // punya caption/perintah — cmd akan null
         const isAudioMsg = msgType === 'audioMessage' || msgType === 'pttMessage'
-        if (pending && isAudioMsg && (Date.now() - pending.timestamp) < PENDING_TTL) {          log(`🎵 Custom audio diterima dari ${name}`)
+        if (pending && isAudioMsg && (Date.now() - pending.timestamp) < PENDING_TTL) {
+          log(`🎵 Custom audio diterima dari ${name}`)
           pendingCustom.delete(pendingKey)
           const audioInfo = extractMediaInfo(norm)
           if (!audioInfo) {
@@ -334,19 +390,27 @@ async function startBot() {
             continue
           }
           await sock.sendMessage(from, { text: '⏳ Memproses soundsticker...' }, { quoted: msg })
-          const [stickerBuf, audioBuf] = await Promise.all([
-            toStickerBufferFast(pending.buffer, pending.mimetype),
-            downloadMedia(audioInfo).then(b => toOpusOgg(b, audioInfo.mimetype))
-          ])
-          await sock.sendMessage(from, {
-            audioSticker: {
-              sticker: stickerBuf,
-              audio: audioBuf,
-              animated: isAnimatedMime(pending.mimetype),
-              seconds: 15
-            }
-          }, { quoted: msg })
-          log('✅ Soundsticker custom terkirim')
+          try {
+            const [stickerBuf, audioBuf] = await Promise.all([
+              toStickerBufferFast(pending.buffer, pending.mimetype),
+              downloadMedia(audioInfo).then(b => toOpusOgg(b, audioInfo.mimetype))
+            ])
+            await sock.sendMessage(from, {
+              audioSticker: {
+                sticker: stickerBuf,
+                audio: audioBuf,
+                animated: isAnimatedMime(pending.mimetype),
+                seconds: 15
+              }
+            }, { quoted: msg })
+            log('✅ Soundsticker custom terkirim')
+          } catch (e) {
+            log('❌ SSC error: ' + e.message)
+            await sock.sendMessage(MY_JID, { text: `❌ SSC gagal: ${e.message}` })
+            await sock.sendMessage(from, { text: '❌ Gagal memproses. Coba kirim ulang voice note.' }, { quoted: msg })
+            // Simpan ulang pending biar bisa coba lagi
+            pendingCustom.set(pendingKey, { ...pending, timestamp: Date.now() })
+          }
           continue
         }
         if (pending && (Date.now() - pending.timestamp) >= PENDING_TTL) {

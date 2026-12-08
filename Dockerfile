@@ -1,6 +1,6 @@
 FROM node:22-slim
 
-# Install FFmpeg + dependencies sharp
+# Install FFmpeg + libvips untuk sharp
 RUN apt-get update && apt-get install -y \
     ffmpeg \
     libvips-dev \
@@ -8,18 +8,15 @@ RUN apt-get update && apt-get install -y \
 
 WORKDIR /app
 
-# Copy package files dulu (layer cache)
 COPY package.json package-lock.json* ./
-
-# Install dependencies
 RUN npm install --omit=dev
 
-# Copy source code
 COPY index.js media.js export-auth.js ./
 
-# Buat folder auth (akan diisi dari env WA_AUTH_DATA saat runtime)
 RUN mkdir -p auth
 
-EXPOSE 3000
+# Koyeb default port adalah 8080
+ENV PORT=8080
+EXPOSE 8080
 
 CMD ["node", "index.js"]
