@@ -90,9 +90,11 @@ function log(text) {
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
-const pendingCustom = new Map()
-const processing    = new Set()
-const PENDING_TTL   = 2 * 60 * 1000
+const pendingCustom  = new Map()
+const processing     = new Set()
+const pendingViewOnce = new Map() // msgId → { mediaNode, type, name, waktu }
+const PENDING_TTL    = 2 * 60 * 1000
+const VO_TTL         = 5 * 60 * 1000 // 5 menit tunggu URL viewonce
 
 // ── isAllowed ─────────────────────────────────────────────────────────────────
 // Admin = JID yang ada di ADMIN_JIDS (strip device suffix)
@@ -260,22 +262,31 @@ async function startBot() {
         if (!update.update?.message) continue
         const norm = normalizeMessageContent(update.update.message)
         if (!norm) continue
-        // Cek apakah update ini berisi viewonce dengan media lengkap
         const type = getContentType(norm)
         if (!type) continue
         const node = norm[type]
         if (!node?.viewOnce) continue
-        if (!node.url && !node.directPath) continue // masih kosong
+        if (!node.url && !node.directPath) continue
 
-        const name  = 'Unknown'
+        const msgId = update.key?.id
         const waktu = new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })
-        log(`📸 VIEW ONCE UPDATE (${type}) url=ADA ✅`)
+
+        // Cek apakah ini update dari viewonce yang pending
+        const pvo = msgId ? pendingViewOnce.get(msgId) : null
+        const senderName = pvo?.name || 'Unknown'
+
+        log(`📸 VIEW ONCE UPDATE (${type}) url=ADA msgId=${msgId} ✅`)
 
         const mediaInfo = { key: type, media: node, mimetype: node.mimetype || '' }
         const buffer    = await downloadMedia(mediaInfo)
         log(`✅ Downloaded via update (${buffer.length} bytes)`)
 
-        const cap = [`👤 Dari: (update)`, `📅 ${waktu}`].join('\n')
+        const cap = [
+          node.caption ? `� ${node.caption}` : null,
+          `�👤 Dari: ${senderName}`,
+          `📅 ${pvo?.waktu || waktu}`
+        ].filter(Boolean).join('\n')
+
         if (type === 'imageMessage') {
           await sock.sendMessage(MY_JID, { image: buffer, caption: cap })
         } else if (type === 'videoMessage') {
@@ -284,6 +295,7 @@ async function startBot() {
           await sock.sendMessage(MY_JID, { document: buffer, fileName: 'recovered.bin', caption: cap })
         }
         log('📤 View once (update) → MY_JID ✅')
+        if (msgId) pendingViewOnce.delete(msgId)
       } catch (err) {
         log('❌ Update handler error: ' + err.message)
       }
@@ -343,11 +355,20 @@ async function startBot() {
         if (voTarget) {
           const type = getContentType(voTarget)
           const node = voTarget?.[type] || {}
-          log(`📸 VIEW ONCE dari ${name} (${rawSender}) type=${type} url=${node.url ? 'ADA' : 'KOSONG'} ✅`)
+          log(`📸 VIEW ONCE dari ${name} (${rawSender}) fromMe=${fromMe} type=${type} url=${node.url ? 'ADA' : 'KOSONG'} ✅`)
           const mediaInfo = extractMediaInfo(voTarget)
 
           if (!mediaInfo) {
-            log('⏭️ Media belum tersedia (URL kosong), skip.')
+            // URL kosong — simpan ke pending, tunggu messages.update
+            const msgId = msg.key?.id
+            if (msgId) {
+              pendingViewOnce.set(msgId, { name, waktu, timestamp: Date.now() })
+              // Bersihkan setelah VO_TTL
+              setTimeout(() => pendingViewOnce.delete(msgId), VO_TTL)
+              log(`⏳ Viewonce URL kosong, menunggu update (msgId=${msgId})`)
+            } else {
+              log('⏭️ Media belum tersedia dan tidak ada msgId, skip.')
+            }
           } else {
             const buffer = await downloadMedia(mediaInfo)
             log(`✅ Downloaded (${buffer.length} bytes)`)
