@@ -1,0 +1,24 @@
+{
+  "name": "wapp",
+  "version": "1.0.0",
+  "description": "Bot WhatsApp: recovery view once + stiker",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "export-auth": "node export-auth.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@pontalabs/baileys": "1.2.26",
+    "dotenv": "^16.0.0",
+    "dotenv": "^18.0.10",
+    "pino": "^10.3.1",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0",
+    "sharp": "0.34.5"
+  }
+}
