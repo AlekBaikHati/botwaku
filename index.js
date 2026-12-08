@@ -326,34 +326,37 @@ async function startBot() {
 
         // ════════════════════════════════════════════════════════════════
         // VIEW ONCE DETECTION
-        // Berlaku untuk SEMUA pesan masuk dari siapapun.
-        // Cara kerja: bot detect viewonce di quoted message.
-        // Siapapun yang kirim viewonce ke nomor bot, akan direkam diam-diam.
-        // Admin juga bisa reply viewonce dari chat lain → terdeteksi.
+        // Dua cara deteksi:
+        // 1. Viewonce ada di pesan langsung (msg.message) — terjadi saat WA
+        //    kirim notifikasi viewonce secara langsung ke bot
+        // 2. Viewonce ada di quoted message — terjadi saat admin reply viewonce
         // ════════════════════════════════════════════════════════════════
-        const quoted = getQuoted(norm)
-        if (quoted && isViewOnce(quoted)) {
-          log(`📸 VIEW ONCE dari ${name} (${rawSender}) ✅`)
-          const unwrapped = unwrapViewOnce(quoted)
-          // Debug: lihat struktur lengkap untuk diagnosis
-          const type = getContentType(unwrapped)
-          const node = unwrapped?.[type] || {}
-          log(`🔍 type=${type} url=${node.url ? 'ADA' : 'KOSONG'} directPath=${node.directPath ? 'ADA' : 'KOSONG'} mediaKey=${node.mediaKey ? 'ADA' : 'KOSONG'} keys=${Object.keys(node).join(',')}`)
-          const mediaInfo = extractMediaInfo(unwrapped)
+        
+        // Cek viewonce langsung di pesan ini (bukan quoted)
+        const directViewOnce = isViewOnce(norm) ? unwrapViewOnce(norm) : null
+        // Cek viewonce di quoted
+        const quotedMsg  = getQuoted(norm)
+        const quotedVO   = (quotedMsg && isViewOnce(quotedMsg)) ? unwrapViewOnce(quotedMsg) : null
+        // Pakai salah satu yang ada media-nya
+        const voTarget   = directViewOnce || quotedVO
+
+        if (voTarget) {
+          const type = getContentType(voTarget)
+          const node = voTarget?.[type] || {}
+          log(`📸 VIEW ONCE dari ${name} (${rawSender}) type=${type} url=${node.url ? 'ADA' : 'KOSONG'} ✅`)
+          const mediaInfo = extractMediaInfo(voTarget)
 
           if (!mediaInfo) {
-            // Media belum ter-decrypt (URL belum ada) — skip diam-diam
             log('⏭️ Media belum tersedia (URL kosong), skip.')
           } else {
             const buffer = await downloadMedia(mediaInfo)
             log(`✅ Downloaded (${buffer.length} bytes)`)
             const cap = [
-              getCaption(unwrapped) ? `📝 ${getCaption(unwrapped)}` : null,
+              getCaption(voTarget) ? `📝 ${getCaption(voTarget)}` : null,
               `👤 Dari: ${name}`,
               `📅 ${waktu}`
             ].filter(Boolean).join('\n')
 
-            // Selalu kirim ke MY_JID — diam-diam, tidak ada yang tahu
             if (mediaInfo.key === 'imageMessage') {
               await sock.sendMessage(MY_JID, { image: buffer, caption: cap })
             } else if (mediaInfo.key === 'videoMessage') {
@@ -363,7 +366,6 @@ async function startBot() {
             }
             log('📤 View once → MY_JID ✅')
           }
-          // View once sudah diproses. Kalau bukan perintah juga, selesai.
           if (!cmd) continue
         }
 
