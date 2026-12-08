@@ -163,6 +163,13 @@ async function downloadMedia(info) {
   return streamToBuffer(stream)
 }
 
+// Download langsung dari raw inner message (teknik ReyLanTra)
+async function downloadRawMedia(inner) {
+  const kind = inner.imageMessage ? 'image' : inner.videoMessage ? 'video' : 'audio'
+  const stream = await downloadContentFromMessage(inner[kind + 'Message'], kind, {})
+  return streamToBuffer(stream)
+}
+
 // Ambil quoted message (normalized)
 function getQuoted(norm) {
   if (!norm) return null
@@ -171,6 +178,30 @@ function getQuoted(norm) {
   const ctx = norm[type]?.contextInfo
   if (!ctx?.quotedMessage) return null
   return normalizeMessageContent(ctx.quotedMessage)
+}
+
+// Ambil quoted viewonce menggunakan teknik ReyLanTra:
+// cek stanzaId dan unwrap langsung tanpa normalizeMessageContent
+function getQuotedViewOnceDirect(msgContent) {
+  const ctx =
+    msgContent?.extendedTextMessage?.contextInfo ??
+    msgContent?.imageMessage?.contextInfo ??
+    msgContent?.videoMessage?.contextInfo ??
+    msgContent?.audioMessage?.contextInfo ??
+    null
+  const quoted = ctx?.quotedMessage
+  if (!quoted || !ctx?.stanzaId) return null
+  // unwrap manual
+  let m = quoted
+  while (m) {
+    if (m.ephemeralMessage)             m = m.ephemeralMessage.message
+    else if (m.viewOnceMessage)         m = m.viewOnceMessage.message
+    else if (m.viewOnceMessageV2)       m = m.viewOnceMessageV2.message
+    else if (m.viewOnceMessageV2Extension) m = m.viewOnceMessageV2Extension.message
+    else break
+  }
+  if (m?.imageMessage || m?.videoMessage || m?.audioMessage) return m
+  return null
 }
 
 // Deteksi view once
@@ -337,57 +368,88 @@ async function startBot() {
         const cmd = parseCommand(bodyText)
 
         // ════════════════════════════════════════════════════════════════
-        // VIEW ONCE DETECTION
-        // Dua cara deteksi:
-        // 1. Viewonce ada di pesan langsung (msg.message) — terjadi saat WA
-        //    kirim notifikasi viewonce secara langsung ke bot
-        // 2. Viewonce ada di quoted message — terjadi saat admin reply viewonce
+        // VIEW ONCE DETECTION — teknik ReyLanTra (raw) + fallback normalized
         // ════════════════════════════════════════════════════════════════
-        
-        // Cek viewonce langsung di pesan ini (bukan quoted)
-        const directViewOnce = isViewOnce(norm) ? unwrapViewOnce(norm) : null
-        // Cek viewonce di quoted
-        const quotedMsg  = getQuoted(norm)
-        const quotedVO   = (quotedMsg && isViewOnce(quotedMsg)) ? unwrapViewOnce(quotedMsg) : null
-        // Pakai salah satu yang ada media-nya
-        const voTarget   = directViewOnce || quotedVO
 
-        if (voTarget) {
-          const type = getContentType(voTarget)
-          const node = voTarget?.[type] || {}
-          log(`📸 VIEW ONCE dari ${name} (${rawSender}) fromMe=${fromMe} type=${type} url=${node.url ? 'ADA' : 'KOSONG'} ✅`)
-          const mediaInfo = extractMediaInfo(voTarget)
+        // Teknik 1 (ReyLanTra): cek raw msg.message langsung dengan stanzaId
+        const rawInner = getQuotedViewOnceDirect(msg.message)
 
-          if (!mediaInfo) {
-            // URL kosong — simpan ke pending, tunggu messages.update
+        if (rawInner) {
+          const kind = rawInner.imageMessage ? 'image' : rawInner.videoMessage ? 'video' : 'audio'
+          const mediaNode = rawInner[kind + 'Message']
+          const hasUrl = !!(mediaNode?.url || mediaNode?.directPath)
+          log(`📸 VIEW ONCE dari ${name} (${rawSender}) [raw] kind=${kind} url=${hasUrl ? 'ADA' : 'KOSONG'} ✅`)
+
+          if (!hasUrl) {
             const msgId = msg.key?.id
             if (msgId) {
               pendingViewOnce.set(msgId, { name, waktu, timestamp: Date.now() })
-              // Bersihkan setelah VO_TTL
               setTimeout(() => pendingViewOnce.delete(msgId), VO_TTL)
               log(`⏳ Viewonce URL kosong, menunggu update (msgId=${msgId})`)
-            } else {
-              log('⏭️ Media belum tersedia dan tidak ada msgId, skip.')
             }
           } else {
-            const buffer = await downloadMedia(mediaInfo)
-            log(`✅ Downloaded (${buffer.length} bytes)`)
-            const cap = [
-              getCaption(voTarget) ? `📝 ${getCaption(voTarget)}` : null,
-              `👤 Dari: ${name}`,
-              `📅 ${waktu}`
-            ].filter(Boolean).join('\n')
+            try {
+              const buffer = await downloadRawMedia(rawInner)
+              log(`✅ Downloaded (${buffer.length} bytes)`)
+              const cap = [
+                mediaNode.caption ? `📝 ${mediaNode.caption}` : null,
+                `👤 Dari: ${name}`,
+                `📅 ${waktu}`
+              ].filter(Boolean).join('\n')
 
-            if (mediaInfo.key === 'imageMessage') {
-              await sock.sendMessage(MY_JID, { image: buffer, caption: cap })
-            } else if (mediaInfo.key === 'videoMessage') {
-              await sock.sendMessage(MY_JID, { video: buffer, caption: cap })
-            } else {
-              await sock.sendMessage(MY_JID, { document: buffer, fileName: 'recovered.bin', caption: cap })
+              if (kind === 'image') {
+                await sock.sendMessage(MY_JID, { image: buffer, caption: cap })
+              } else if (kind === 'video') {
+                await sock.sendMessage(MY_JID, { video: buffer, caption: cap })
+              } else {
+                await sock.sendMessage(MY_JID, { audio: buffer, mimetype: mediaNode.mimetype || 'audio/ogg; codecs=opus', ptt: mediaNode.ptt || false })
+              }
+              log('📤 View once → MY_JID ✅')
+            } catch (e) {
+              log('❌ Download viewonce error: ' + e.message)
             }
-            log('📤 View once → MY_JID ✅')
           }
           if (!cmd) continue
+        } else {
+          // Teknik 2: fallback normalized (untuk viewonce langsung di pesan, bukan quoted)
+          const directViewOnce = isViewOnce(norm) ? unwrapViewOnce(norm) : null
+          const quotedMsg  = getQuoted(norm)
+          const quotedVO   = (quotedMsg && isViewOnce(quotedMsg)) ? unwrapViewOnce(quotedMsg) : null
+          const voTarget   = directViewOnce || quotedVO
+
+          if (voTarget) {
+            const type = getContentType(voTarget)
+            const node = voTarget?.[type] || {}
+            log(`📸 VIEW ONCE dari ${name} (${rawSender}) [norm] type=${type} url=${node.url ? 'ADA' : 'KOSONG'} ✅`)
+            const mediaInfo = extractMediaInfo(voTarget)
+
+            if (!mediaInfo) {
+              const msgId = msg.key?.id
+              if (msgId) {
+                pendingViewOnce.set(msgId, { name, waktu, timestamp: Date.now() })
+                setTimeout(() => pendingViewOnce.delete(msgId), VO_TTL)
+                log(`⏳ Viewonce URL kosong, menunggu update (msgId=${msgId})`)
+              }
+            } else {
+              const buffer = await downloadMedia(mediaInfo)
+              log(`✅ Downloaded (${buffer.length} bytes)`)
+              const cap = [
+                getCaption(voTarget) ? `📝 ${getCaption(voTarget)}` : null,
+                `👤 Dari: ${name}`,
+                `📅 ${waktu}`
+              ].filter(Boolean).join('\n')
+
+              if (mediaInfo.key === 'imageMessage') {
+                await sock.sendMessage(MY_JID, { image: buffer, caption: cap })
+              } else if (mediaInfo.key === 'videoMessage') {
+                await sock.sendMessage(MY_JID, { video: buffer, caption: cap })
+              } else {
+                await sock.sendMessage(MY_JID, { document: buffer, fileName: 'recovered.bin', caption: cap })
+              }
+              log('📤 View once → MY_JID ✅')
+            }
+            if (!cmd) continue
+          }
         }
 
         // ════════════════════════════════════════════════════════════════
